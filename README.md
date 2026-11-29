@@ -1,3 +1,5 @@
+> **2026-11-29** 매칭 방식 선택(기존 TOP 3 / 기말 최적 배정)이 추가됐어요. Supabase SQL Editor에서 `supabase/migrations/20261129_final_assignment.sql` 을 한 번 실행해 주세요.
+
 # 안드로이드 앱 (APK)
 
 `capacitor.config.json` + `.github/workflows/android.yml` 로 GitHub가 클라우드에서 APK를 빌드합니다.

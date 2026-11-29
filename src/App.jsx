@@ -10,6 +10,24 @@ import { currentPrice, hoursLeft, matchingResult, rankProducts, topBuyers, relia
 import { supabase, HAS_SUPABASE, imageUrl } from './lib/supabase'
 import PriorityPicker, { BUYER_FACTOR_LABELS } from './PriorityPicker'
 import { authErrorMessage } from './lib/authErrors'
+import { finalProductResult, finalRankProducts, solveAssignment, solveGreedy } from './lib/finalModel'
+
+const MODES = [
+  { key: 'top3', label: '기존 TOP 3 추천', desc: '판매자가 점수 상위 구매자 3명 중에서 직접 고르는 방식 (5요인 점수 · 반경 1.5km 컷)' },
+  { key: 'final', label: '기말 최적 배정', desc: '모든 판매상품과 구매요청을 한꺼번에 보고 전체 점수 합이 가장 큰 1:1 배정을 계산 (할당 모형 · 헝가리안)' }
+]
+function ModeSwitch({ mode, onChange }) {
+  const cur = MODES.find(m => m.key === mode) ?? MODES[0]
+  return <div className="algo-switch"><span className="mode-label">매칭 방식</span><div className="mode-buttons" role="radiogroup" aria-label="매칭 방식">{MODES.map(m => <button key={m.key} type="button" role="radio" aria-checked={mode === m.key} className={mode === m.key ? 'on' : ''} onClick={() => onChange(m.key)}>{m.label}</button>)}</div><small>{cur.desc}</small></div>
+}
+function AssignmentSummary({ state, onReload }) {
+  if (!state) return null
+  if (state.loading) return <div className="assign-summary">전체 배정을 계산하는 중...</div>
+  if (state.error) return <div className="assign-summary error"><Info size={16}/><div><b>기말 배정 계산을 불러오지 못했어요.</b><span>Supabase SQL Editor에서 supabase/migrations/20261129_final_assignment.sql 을 먼저 실행해 주세요. ({state.error})</span></div></div>
+  const { opt, greedy } = state
+  const gain = Math.round((opt.total - greedy.total) * 100) / 100
+  return <div className="assign-summary"><div className="as-stats"><div><small>배정 건수</small><b>{opt.matched}<span>건</span></b><em>구매자 {opt.buyerCount}명 · 상품 {opt.productCount}개 중</em></div><div><small>전체 최적 배정 총점 Z</small><b>{opt.total.toFixed(1)}</b><em>헝가리안 알고리즘</em></div><div><small>최고점부터 순차 배정</small><b>{greedy.total.toFixed(1)}</b><em>{greedy.matched}건 · 최적보다 {gain.toFixed(1)}점 낮음</em></div></div><p>제약: 상품 1개는 최대 1명에게(C1), 구매자 1명은 요청이 여러 개여도 최대 1건(C2), 같은 상품·다른 계정·판매 중·예산·거래시간이 맞는 쌍만(C3). 점수는 구매자 우선순위 가중치로 계산한 M<sub>ij</sub>예요. <button className="text-button" onClick={onReload}>다시 계산</button></p></div>
+}
 
 const makeDate = (days = 1, hours = 0) => {
   const date = new Date(Date.now() + days * 86400000 + hours * 3600000)
@@ -58,18 +76,18 @@ function Empty({ icon: Icon, title, subtitle, action, onAction }) {
   return <div className="empty"><div className="empty-icon"><Icon size={28}/></div><h3>{title}</h3><p>{subtitle}</p>{action && <button className="button primary" onClick={onAction}>{action}<ArrowRight size={16}/></button>}</div>
 }
 
-function ProductCard({ product, request, userId, onReserve, onRequest, inProgress, preview = false, onPreview }) {
+function ProductCard({ product, request, userId, onReserve, onRequest, inProgress, preview = false, onPreview, mode = 'top3', assigned = false }) {
   const cfg = buyerConfig(request)
   const item = findItem(product.product_key)
-  const result = !preview && request ? matchingResult(product, request, userId, Date.now(), cfg) : null
+  const result = !preview && request ? (mode === 'final' ? finalProductResult(product, request, Date.now()) : matchingResult(product, request, userId, Date.now(), cfg)) : null
   const price = result?.price ?? currentPrice(product)
   const own = !preview && product.seller_id === userId
   const isAvailable = product.status === 'active' && new Date(product.expires_at).getTime() > Date.now()
   const photo = product.image_path && imageUrl(product.image_path)
-  return <article className="product-card">
+  return <article className={`product-card ${assigned ? 'assigned' : ''}`}>
     <div className={`product-visual ${item.color}`}>
       {photo ? <img src={photo} alt={`${product.title} 사진`}/> : <span className="product-emoji">{item.icon}</span>}
-      <span className="image-category">{item.category}</span>
+      <span className="image-category">{item.category}</span>{assigned && <span className="assigned-chip"><Check size={13}/>나에게 배정</span>}
       {preview ? <span className="score-chip"><Info size={13}/>체험 예시</span> : result && <span className="score-chip" title="내 우선순위로 계산한 점수"><Sparkles size={13}/>내 기준 {result.score.toFixed(1)}점</span>}
     </div>
     <div className="product-content">
@@ -103,6 +121,13 @@ function TopBuyers({ product, list, onLoad, loading, busyId, onSelect }) {
   return <div className="top-buyers"><div className="top-buyers-head"><Sparkles size={14}/> 추천 구매자 TOP {MODEL.topN} <small>현재가 {KRW(currentPrice(product))} 기준 · M = 100(0.30P + 0.25D + 0.20T + 0.15R + 0.10U)</small>{onLoad && <button className="text-button" onClick={onLoad}>새로고침</button>}</div>
     {list.length===0 ? <p className="muted-small">조건(희망상품·수량·예산·거래시간)을 만족하는 구매자가 아직 없어요.</p> :
     <ol>{list.map((c,i)=><li key={c.id}><span className="tb-rank">{i+1}</span><div className="tb-info"><b>{c.request.nickname ?? c.request.demo_buyer ?? '구매자'}</b><small>{c.request.meetup_label} · {c.km.toFixed(2)}km · 예산 {KRW(c.request.max_budget)} · 긴급도 {c.request.urgency} · 신뢰도 {reliability(c.request.completed_count,c.request.closed_count).toFixed(2)}</small><div className="tb-factors">{FACTORS.map(k=><span key={k}>{k} {c.factors[k].toFixed(2)}</span>)}</div></div><b className="tb-score">{c.score.toFixed(1)}</b><button className="button tiny primary" disabled={busyId===`sel-${c.id}`} onClick={()=>onSelect(c)}>선택</button></li>)}</ol>}
+  </div>
+}
+
+function AssignedBuyer({ product, pair, busyId, onSelect }) {
+  if (!pair) return <div className="top-buyers"><p className="muted-small">이번 전체 배정에서 이 상품에 배정된 구매자가 없어요. (조건이 맞는 구매자가 없거나, 다른 상품에 배정되는 편이 전체 점수가 더 높아요.)</p></div>
+  return <div className="top-buyers"><div className="top-buyers-head"><Sparkles size={14}/> 이 상품의 배정 구매자 <small>현재가 {KRW(pair.price ?? currentPrice(product))} 기준 · 기본 가중치 M = 100(0.30P + 0.25D + 0.20T + 0.15R + 0.10U)</small></div>
+    <ol><li><span className="tb-rank">✓</span><div className="tb-info"><b>{pair.buyer_nickname ?? '구매자'}</b><small>{pair.km != null ? `${pair.km.toFixed(2)}km · ` : ''}전체 최적 배정 결과 · 구매자 기준 점수 {pair.score.toFixed(1)}</small>{pair.factors && <div className="tb-factors">{['P','D','T','R','U'].map(k=><span key={k}>{k} {pair.factors[k].toFixed(2)}</span>)}</div>}</div><b className="tb-score">{pair.score_default.toFixed(1)}</b><button className="button tiny primary" disabled={busyId===`sel-${pair.request_id}`} onClick={()=>onSelect({ id: pair.request_id, request: { id: pair.request_id, nickname: pair.buyer_nickname } })}>선택</button></li></ol>
   </div>
 }
 
@@ -209,6 +234,9 @@ export default function App() {
   const [menu, setMenu] = useState(false)
   const install = useInstallPrompt()
   const [iosHelp, setIosHelp] = useState(false)
+  const [mode, setModeState] = useState(() => { try { return localStorage.getItem('hanadeo-mode') === 'final' ? 'final' : 'top3' } catch { return 'top3' } })
+  const setMode = m => { setModeState(m); try { localStorage.setItem('hanadeo-mode', m) } catch { /* 저장 불가 환경 */ } }
+  const [assignState, setAssignState] = useState(null)
   // 화면을 바꾸면 앱처럼 맨 위에서 시작
   useEffect(() => { try { window.scrollTo({ top: 0 }) } catch {} }, [page])
   const user = session?.user
@@ -269,8 +297,21 @@ export default function App() {
   }, [session?.user?.id, notify])
   useEffect(() => { refresh() }, [refresh])
 
+  // 기말 모형: 거래 가능한 모든 쌍의 점수표를 받아 전체 최적 배정을 계산
+  const loadAssignment = useCallback(async () => {
+    if (!session?.user?.id) return
+    setAssignState(s => ({ ...(s ?? {}), loading: true, error: null }))
+    const { data, error } = await supabase.rpc('assignment_pairs')
+    if (error) return setAssignState({ loading: false, error: error.message })
+    const pairs = (data ?? []).map(r => ({ ...r, score: Number(r.score_personal), score_default: Number(r.score_default),
+      factors: r.f_p == null ? null : { P: +r.f_p, D: +r.f_d, T: +r.f_t, R: +r.f_r, U: +r.f_u }, km: r.distance_km == null ? null : +r.distance_km }))
+    setAssignState({ loading: false, error: null, pairs, opt: solveAssignment(pairs), greedy: solveGreedy(pairs) })
+  }, [session?.user?.id])
+  useEffect(() => { if (mode === 'final') loadAssignment() }, [mode, loadAssignment, liveProducts, liveRequests, liveMatches])
+  const myAssigned = mode === 'final' && user ? assignState?.opt?.byBuyer.get(user.id) : null
+
   const activeProducts = useMemo(() => products.filter(p=>p.status==='active'&&new Date(p.expires_at)>new Date()),[products])
-  const recommended = useMemo(()=>activeRequest ? rankProducts(activeProducts, activeRequest, user?.id, Date.now(), buyerConfig(activeRequest)) : [],[activeProducts,activeRequest,user?.id])
+  const recommended = useMemo(()=>!activeRequest ? [] : mode==='final' ? finalRankProducts(activeProducts, activeRequest, user?.id, Date.now()) : rankProducts(activeProducts, activeRequest, user?.id, Date.now(), buyerConfig(activeRequest)),[activeProducts,activeRequest,user?.id,mode])
   const rankedMap = useMemo(()=>new Map(recommended.map(p=>[p.id,p])),[recommended])
   const passesSearch = useCallback(p => {
     const item=findItem(p.product_key)
@@ -320,12 +361,13 @@ export default function App() {
     finally {setBusyId(null)}
   }
 
-  const handleReserve = async product => {
-    if (!activeRequest) return setPage('request')
+  const handleReserve = async (product, requestId) => {
+    const rid = requestId ?? activeRequest?.id
+    if (!rid) return setPage('request')
     setBusyId(product.id)
     try {
       {
-        const {error}=await supabase.rpc('reserve_match',{p_product_id:product.id,p_request_id:activeRequest.id})
+        const {error}=await supabase.rpc('reserve_match',{p_product_id:product.id,p_request_id:rid})
         if(error) throw error
         await refresh()
       }
@@ -423,18 +465,24 @@ export default function App() {
       {page==='discover' && <>
         <section className="hero"><div className="container hero-grid"><div className="hero-copy"><Pill icon={Leaf}>함께 나누면 더 커지는 가치</Pill><h1>남는 하나가,<br/><span>누군가에게</span><br/>필요한 하나로.</h1><p>1+1 상품을 필요한 이웃과 연결해요.<br/>거리부터 가격, 거래 시간까지 똑똑하게.</p><div className="hero-buttons"><button className="button primary" onClick={()=>setPage('request')}>맞는 상품 찾기 <ArrowRight size={17}/></button><button className="button subtle" onClick={()=>setPage('sell')}>상품 등록하기 <Plus size={16}/></button></div><div className="hero-stats"><div><b>{activeProducts.length}<span>개</span></b><small>나눔 상품</small></div><div><b>{matches.filter(m=>m.status==='completed').length}<span>건</span></b><small>완료된 거래</small></div><div><b>5<span>가지</span></b><small>매칭 지표</small></div></div></div><div className="hero-art" aria-hidden="true"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="floating-card float-one"><span>🥛</span><div><small>방금 등록됐어요</small><b>우유 1L</b></div><div className="float-check"><Check size={15}/></div></div><div className="giant-heart"><HeartHandshake size={92} strokeWidth={1.4}/><span className="heart-spark one">✦</span><span className="heart-spark two">✳</span></div><div className="floating-card float-two"><div className="float-circle"><Sparkles size={19}/></div><div><small>스마트 매칭</small><b>가까운 이웃 추천!</b></div></div><div className="orbit-caption">SHARE MORE · WASTE LESS</div></div></div></section>
         <section className="container catalog-section"><div className="section-heading"><div><Pill icon={Sparkles}>{activeRequest?'나에게 딱 맞는 추천':'NEARBY SHARING'}</Pill><h2>{activeRequest?'내 조건에 맞는 상품':'지금 나눔 중인 상품'}<span className="heading-count">{shownProducts.length}</span></h2><p>{activeRequest?`${findItem(activeRequest.product_key).name} · 최대 ${KRW(activeRequest.max_budget)} · 내 우선순위 ${(isValidPriority(activeRequest.priority)?activeRequest.priority:DEFAULT_PRIORITY).map(k=>BUYER_FACTOR_LABELS[k]).join(' > ')}`:'가까운 이웃들이 기다리고 있는 1+1 상품을 살펴보세요.'}</p></div><button className="button subtle" onClick={()=>setPage('request')}>{activeRequest?'구매 요청 추가하기':'내 조건으로 찾기'}<ArrowRight size={16}/></button></div>
+        <ModeSwitch mode={mode} onChange={setMode}/>
+        {mode==='final' && <AssignmentSummary state={assignState} onReload={loadAssignment}/>}
+        {mode==='final' && myAssigned && (()=>{const prod=activeProducts.find(p=>p.id===myAssigned.product_id);const req=openRequests.find(r=>r.id===myAssigned.request_id);return prod && req ? <div className="my-assignment"><div><Pill icon={Check}>MY ASSIGNMENT</Pill><h3>나에게 배정된 상품</h3><p>전체 최적 배정에서 <b>{findItem(req.product_key).name}</b> 요청에 이 상품이 배정됐어요. 예약하면 거래가 시작돼요.</p></div><div className="product-grid single"><ProductCard product={prod} request={req} userId={user.id} mode="final" assigned onReserve={p=>handleReserve(p, req.id)} onRequest={()=>setPage('request')} inProgress={busyId===prod.id}/></div></div> : null})()}
+        {mode==='final' && assignState?.opt && !myAssigned && openRequests.length>0 && <p className="muted-small assign-none">이번 전체 배정에서는 내 요청에 배정된 상품이 없어요. 아래 조건에 맞는 상품을 직접 예약할 수도 있어요.</p>}
         {openRequests.length>0 && <div className="request-selector"><span><Zap size={15}/> 적용 중인 구매 요청</span><select value={activeRequest?.id||''} onChange={e=>setActiveRequestId(e.target.value)}>{openRequests.map(r=><option value={r.id} key={r.id}>{findItem(r.product_key).name} · {KRW(r.max_budget)} 이하 · {shortDate(r.created_at)}</option>)}</select><button onClick={()=>setActiveRequestId('__none__')} title="추천 보기만 해제 (요청은 유지)" className="text-button">{activeRequest?'추천 해제':''}</button>{activeRequest && <button onClick={()=>setShowPriority(v=>!v)} className="text-button">내 우선순위 {showPriority?'접기':'바꾸기'}</button>}{activeRequest && <button onClick={()=>closeRequest(activeRequest)} disabled={busyId===activeRequest.id} title="더 이상 필요 없으면 요청을 닫아요" className="text-button">요청 닫기</button>}</div>}
         {activeRequest && showPriority && <div className="priority-panel"><div><b>내 우선순위</b><p>순서를 바꾸면 아래 추천 순서와 '내 기준' 점수가 바로 바뀌어요.</p></div><PriorityPicker compact value={pickedRequest.priority} onChange={pr=>updatePriority(pickedRequest,pr)}/></div>}
         <div className="catalog-tools"><div className="search-box"><Search size={18}/><input placeholder="어떤 상품을 찾으세요?" value={search} onChange={e=>setSearch(e.target.value)}/>{search && <button aria-label="검색 초기화" onClick={()=>setSearch('')}><X size={14}/></button>}</div><div className="category-chips">{['all',...categories].map(c=><button key={c} onClick={()=>setCategory(c)} className={category===c?'chosen':''}>{c==='all'?'전체':c}</button>)}</div></div>
-        {loading ? <div className="loading-panel">상품을 불러오는 중...</div> : shownProducts.length ? <div className="product-grid">{shownProducts.map(p=><ProductCard key={p.id} product={p} request={activeRequest} userId={user.id} onReserve={handleReserve} onRequest={()=>setPage('request')} inProgress={busyId===p.id}/>)}</div> : <Empty icon={Search} title="조건에 맞는 상품이 없어요" subtitle="다른 상품으로 요청하거나 검색 조건을 변경해 보세요." action="새 구매 요청 만들기" onAction={()=>setPage('request')}/>}
+        {loading ? <div className="loading-panel">상품을 불러오는 중...</div> : shownProducts.length ? <div className="product-grid">{shownProducts.map(p=><ProductCard key={p.id} product={p} request={activeRequest} userId={user.id} mode={mode} assigned={!!myAssigned && myAssigned.product_id===p.id && myAssigned.request_id===activeRequest?.id} onReserve={pr=>handleReserve(pr)} onRequest={()=>setPage('request')} inProgress={busyId===p.id}/>)}</div> : <Empty icon={Search} title="조건에 맞는 상품이 없어요" subtitle="다른 상품으로 요청하거나 검색 조건을 변경해 보세요." action="새 구매 요청 만들기" onAction={()=>setPage('request')}/>}
         {!loading && activeRequest && <div className="other-products"><div className="section-heading"><div><Pill icon={ShoppingBag}>NOW SHARING</Pill><h2>지금 나눔 중인 상품<span className="heading-count">{otherProducts.length}</span></h2><p>내 구매 요청과 조건이 맞지 않는 상품까지 모두 보여줘요. 위 추천에 나온 상품은 빼고 보여줘요.</p></div></div>{otherProducts.length ? <div className="product-grid">{otherProducts.map(p=><ProductCard key={p.id} product={p} request={null} userId={user.id} onReserve={handleReserve} onRequest={()=>setPage('request')} inProgress={busyId===p.id}/>)}</div> : <p className="muted-small">지금 다른 판매 중인 상품이 없어요.</p>}</div>}
         </section>
         <section className="container how-section"><div><Pill icon={ShieldCheck}>HOW IT WORKS</Pill><h2>나눔은 쉽고, 매칭은 똑똑하게.</h2></div><div className="how-grid"><div><span>01</span><div className="how-icon"><Package size={26}/></div><h3>상품 등록</h3><p>남는 1+1 상품의 가격과 거래 시간을 알려주세요.</p></div><div><span>02</span><div className="how-icon"><Sparkles size={26}/></div><h3>조건 매칭</h3><p>상품 일치 후 거리·가격·시간·유통기한을 계산해요.</p></div><div><span>03</span><div className="how-icon"><HeartHandshake size={26}/></div><h3>거래 예약</h3><p>안전한 공개 장소에서 만나 나눔을 완성해요.</p></div></div></section></>}
       {page==='sell' && <section className="container inner-page"><SellForm onSubmit={handleSale} busy={busyId==='sale'}/></section>}
       {page==='request' && <section className="container inner-page"><RequestForm onSubmit={handleRequest} busy={busyId==='request'}/></section>}
       {page==='matches' && <section className="container matches-section"><div className="section-heading"><div><Pill icon={HeartHandshake}>MY SHARING</Pill><h2>내 거래 내역</h2><p>예약 현황을 확인하고, 거래를 완료하거나 취소할 수 있어요.</p></div><button className="button subtle" onClick={()=>setPage('discover')}>상품 둘러보기 <ArrowRight size={15}/></button></div>{matches.length ? <div className="matches-list">{matches.map(m=>{const item=findItem(m.products?.product_key||products.find(p=>p.id===m.product_id)?.product_key);const buyer=m.buyer_id===user.id;return <article className="match-row" key={m.id}><div className={`match-icon ${item.color}`}>{item.icon}</div><div className="match-info"><div className="match-title"><h3>{m.products?.title||products.find(p=>p.id===m.product_id)?.title||'나눔 상품'}</h3><span className={`status status-${m.status}`}>{m.status==='reserved'?'예약 중':m.status==='completed'?'거래 완료':m.no_show?'노쇼':'취소됨'}</span></div><div className="match-meta">{buyer?'구매자':'판매자'}{(m.partner||nicknames[buyer?m.seller_id:m.buyer_id]) ? ` · 상대 ${m.partner||nicknames[buyer?m.seller_id:m.buyer_id]}` : ''} · 매칭 {Number(m.score).toFixed(1)}점 · 예약 {KRW(m.booked_price)} · {shortDate(m.created_at)}</div></div><div className="match-actions">{m.status==='reserved' && <>{!buyer && <button className="button tiny primary" disabled={busyId===m.id} onClick={()=>changeMatch(m,'complete')}>거래 완료 <Check size={14}/></button>}{!buyer && <button className="button tiny outline" disabled={busyId===m.id} onClick={()=>changeMatch(m,'no_show')} title="구매자가 나타나지 않았을 때">노쇼 신고</button>}<button className="button tiny outline" disabled={busyId===m.id} onClick={()=>changeMatch(m,'cancel')}>예약 취소</button></>}{buyer && m.status==='completed' && <RateSeller match={m} myRating={myReviews[m.id]} onRate={rateSeller} busy={busyId===`rate-${m.id}`}/>}</div></article>})}</div>:<Empty icon={HeartHandshake} title="아직 예약된 거래가 없어요" subtitle="먼저 구매 요청을 작성하고 마음에 드는 상품을 예약해 보세요." action="매칭 상품 찾기" onAction={()=>setPage('request')}/>}
-        <div className="section-heading my-products-heading"><div><h2>내 판매글<span className="heading-count">{myProducts.length}</span></h2><p>판매 중인 글마다 매칭점수 상위 구매자 TOP 3를 추천해요. 마음에 드는 구매자를 선택하면 거래가 시작돼요.</p></div></div>
-        {myProducts.length ? <div className="matches-list">{myProducts.map(p=>{const item=findItem(p.product_key);const label={active:'판매 중',reserved:'예약 중',sold:'판매 완료',withdrawn:'내림'}[p.status]||p.status;return <article className="match-row" key={p.id}><div className={`match-icon ${item.color}`}>{item.icon}</div><div className="match-info"><div className="match-title"><h3>{p.title}</h3><span className={`status status-${p.status==='active'?'reserved':p.status==='sold'?'completed':'cancelled'}`}>{label}</span></div><div className="match-meta">현재 {KRW(currentPrice(p))} · 최저 {KRW(p.min_price)} · {p.meetup_label} · {hoursLeft(p.expires_at)}</div></div><div className="match-actions">{p.status==='active' && <button className="button tiny outline" disabled={busyId===p.id} onClick={()=>withdrawProduct(p)}>{confirmId===p.id?'정말 내릴까요? 한 번 더 누르기':'판매 내리기'}</button>}</div>{p.status==='active' && <TopBuyers product={p} list={liveTop[p.id]} onLoad={()=>loadLiveTop(p)} loading={busyId===`top-${p.id}`} busyId={busyId} onSelect={c=>selectBuyer(p,c)}/>}</article>})}</div> : <p className="muted-small">아직 등록한 판매글이 없어요.</p>}
+        <div className="section-heading my-products-heading"><div><h2>내 판매글<span className="heading-count">{myProducts.length}</span></h2><p>{mode==='final'?'전체 최적 배정에서 각 판매글에 배정된 구매자를 보여줘요. 선택하면 거래가 시작돼요.':'판매 중인 글마다 매칭점수 상위 구매자 TOP 3를 추천해요. 마음에 드는 구매자를 선택하면 거래가 시작돼요.'}</p></div></div>
+        <ModeSwitch mode={mode} onChange={setMode}/>
+        {mode==='final' && <AssignmentSummary state={assignState} onReload={loadAssignment}/>}
+        {myProducts.length ? <div className="matches-list">{myProducts.map(p=>{const item=findItem(p.product_key);const label={active:'판매 중',reserved:'예약 중',sold:'판매 완료',withdrawn:'내림'}[p.status]||p.status;return <article className="match-row" key={p.id}><div className={`match-icon ${item.color}`}>{item.icon}</div><div className="match-info"><div className="match-title"><h3>{p.title}</h3><span className={`status status-${p.status==='active'?'reserved':p.status==='sold'?'completed':'cancelled'}`}>{label}</span></div><div className="match-meta">현재 {KRW(currentPrice(p))} · 최저 {KRW(p.min_price)} · {p.meetup_label} · {hoursLeft(p.expires_at)}</div></div><div className="match-actions">{p.status==='active' && <button className="button tiny outline" disabled={busyId===p.id} onClick={()=>withdrawProduct(p)}>{confirmId===p.id?'정말 내릴까요? 한 번 더 누르기':'판매 내리기'}</button>}</div>{p.status==='active' && mode==='final' && assignState?.opt && <AssignedBuyer product={p} pair={assignState.opt.byProduct.get(p.id)} busyId={busyId} onSelect={c=>selectBuyer(p,c)}/>}{p.status==='active' && mode==='top3' && <TopBuyers product={p} list={liveTop[p.id]} onLoad={()=>loadLiveTop(p)} loading={busyId===`top-${p.id}`} busyId={busyId} onSelect={c=>selectBuyer(p,c)}/>}</article>})}</div> : <p className="muted-small">아직 등록한 판매글이 없어요.</p>}
       </section>}
     </main>}
     <footer className="footer"><div className="container footer-inner"><Logo/><div><p>하나의 나눔, 두 배의 가치.</p><small>대학생 1+1 나눔 매칭 프로젝트 · 시연용 프로토타입</small></div><div className="footer-safe"><ShieldCheck size={18}/> 공개 만남 장소에서 안전하게 거래하세요.</div></div></footer>
