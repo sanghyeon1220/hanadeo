@@ -63,15 +63,21 @@ test('문서 7장 예시: 순차 155점 vs 최적 182점', () => {
   assert.equal(opt.byProduct.get('1').buyer_id, 'B'); assert.equal(opt.byProduct.get('2').buyer_id, 'A')
 })
 
-test('C2: 요청이 여러 개인 구매자도 최대 한 건, 그중 점수 높은 요청으로', () => {
+test('C2(수정본 2차): 구매 요청 한 건당 최대 한 번 — 같은 구매자의 콜라·우유 요청은 각각 배정', () => {
   const pairs = [
     { product_id: 'milk', buyer_id: 'A', request_id: 'a-milk', score: 70 },
     { product_id: 'cola', buyer_id: 'A', request_id: 'a-cola', score: 80 },
     { product_id: 'milk', buyer_id: 'B', request_id: 'b-milk', score: 50 }]
   const opt = solveAssignment(pairs)
-  assert.equal(opt.pairs.filter(p => p.buyer_id === 'A').length, 1)
-  assert.equal(opt.total, 130)                          // A-cola 80 + B-milk 50
-  assert.equal(opt.byBuyer.get('A').request_id, 'a-cola')
+  assert.equal(opt.pairs.filter(p => p.buyer_id === 'A').length, 2)
+  assert.equal(opt.total, 150)                          // A-milk 70 + A-cola 80
+  assert.equal(opt.byRequest.get('a-cola').product_id, 'cola')
+  assert.equal(opt.byRequest.has('b-milk'), false)
+  assert.equal(opt.requestCount, 3)
+})
+test('C2: 한 요청에 상품이 여러 개 맞아도 한 건만', () => {
+  const pairs = [{ product_id: 'p1', buyer_id: 'A', request_id: 'a', score: 90 }, { product_id: 'p2', buyer_id: 'A', request_id: 'a', score: 80 }]
+  assert.equal(solveAssignment(pairs).matched, 1); assert.equal(solveAssignment(pairs).total, 90)
 })
 
 // 완전탐색: 각 쌍을 고르거나 말거나, C1·C2 를 지키는 모든 조합 중 최대
@@ -81,12 +87,12 @@ function brute(pairs) {
     if (k === pairs.length) { best = Math.max(best, acc); return }
     go(k + 1, usedP, usedB, acc)
     const p = pairs[k]
-    if (!usedP.has(p.product_id) && !usedB.has(p.buyer_id))
-      go(k + 1, new Set([...usedP, p.product_id]), new Set([...usedB, p.buyer_id]), acc + p.score)
+    if (!usedP.has(p.product_id) && !usedB.has(p.request_id))
+      go(k + 1, new Set([...usedP, p.product_id]), new Set([...usedB, p.request_id]), acc + p.score)
   }
   go(0, new Set(), new Set(), 0); return best
 }
-test('무작위 200개: 원래 모형(요청 단위 x_ij + C1·C2)의 완전탐색 최적값과 같다', () => {
+test('무작위 200개: 수정본 모형(요청 단위 x_ij + C1·C2)의 완전탐색 최적값과 같다', () => {
   const rand = seededRandom(99)
   for (let t = 0; t < 200; t++) {
     const pairs = []

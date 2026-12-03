@@ -1,9 +1,10 @@
 // 하나더 기말 모형 — 할당 모형(OR) 문서 수정본 구현
 // ---------------------------------------------------------------
+// 배정 단위: 판매상품 한 건 ↔ 구매 요청 한 건 (수정본 2차)
 // 결정변수 x_ij = 1 이면 판매상품 i 를 구매 요청 j 에 배정
 // 목적함수  max Z = Σ_i Σ_j M_ij x_ij
 // C1  Σ_j x_ij ≤ 1                (판매상품 한 건당 최대 한 번)
-// C2  Σ_{j∈J_b} Σ_i x_ij ≤ 1       (구매자 한 명당 최대 한 건 — 요청이 여러 개여도)
+// C2  Σ_i x_ij ≤ 1                (구매 요청 한 건당 최대 한 번 — 같은 구매자의 콜라·우유 요청은 각각 배정 가능)
 // C3  x_ij ≤ A_ij                  (상품·계정 G, 판매 상태 S, 예산 p_i(τ) ≤ v_j, 거래시간 H)
 // 입력값 검증  e_i−r_i>0, c_i^S−a_i^S>0, v_j>0, c_j^B−a_j^B>0 을 못 지키면 계산에서 제외
 // C4  x_ij ∈ {0,1}
@@ -16,9 +17,7 @@
 //   U = 긴급도 / 5
 //   M_ij = 100 Σ_k w_jk · 항목_k             (w_j: 구매자가 정한 우선순위에 30·25·20·15·10%)
 //
-// 풀이: C2 때문에 '구매자 × 상품' 표에서 구매자 b 와 상품 i 의 값은
-//   W_bi = max_{j∈J_b} M_ij   (그 구매자의 요청 중 가장 점수가 높은 요청)
-// 이 표에서 1:1 최대 가중 매칭을 구하면 원래 모형의 최적해와 같습니다.
+// 풀이: '구매 요청 × 판매상품' 점수표에서 1:1 최대 가중 매칭을 구하면 원래 모형의 최적해입니다.
 // 이분 그래프 할당이므로 CPLEX 대신 헝가리안 알고리즘으로 정확한 최적해를 구합니다.
 // ---------------------------------------------------------------
 import { hungarianMax } from './assignment.js'
@@ -93,35 +92,35 @@ export function finalRankProducts(products, request, userId, now = Date.now()) {
 
 // pairs: [{ product_id, seller_id, request_id, buyer_id, score }] — score 는 개인화 점수 M_ij
 export function solveAssignment(pairs) {
-  const buyers = [...new Set(pairs.map(p => p.buyer_id))]
+  const requests = [...new Set(pairs.map(p => p.request_id))]
   const products = [...new Set(pairs.map(p => p.product_id))]
-  const bi = new Map(buyers.map((b, i) => [b, i])), pi = new Map(products.map((p, i) => [p, i]))
-  const W = buyers.map(() => products.map(() => null))
-  const best = buyers.map(() => products.map(() => null))
+  const ri = new Map(requests.map((r, i) => [r, i])), pi = new Map(products.map((p, i) => [p, i]))
+  const W = requests.map(() => products.map(() => null))
+  const pair = requests.map(() => products.map(() => null))
   for (const p of pairs) {
-    const r = bi.get(p.buyer_id), c = pi.get(p.product_id)
-    if (W[r][c] == null || p.score > W[r][c]) { W[r][c] = p.score; best[r][c] = p }   // W_bi = max_j M_ij
+    const r = ri.get(p.request_id), c = pi.get(p.product_id)
+    if (W[r][c] == null || p.score > W[r][c]) { W[r][c] = p.score; pair[r][c] = p }   // 같은 쌍이 두 번 오면 높은 점수
   }
-  const chosen = buyers.length && products.length ? hungarianMax(W).map(([r, c]) => best[r][c]) : []
-  return summarize('전체 최적 배정', chosen, buyers.length, products.length)
+  const chosen = requests.length && products.length ? hungarianMax(W).map(([r, c]) => pair[r][c]) : []
+  return summarize('전체 최적 배정', chosen, requests.length, products.length)
 }
 
 // 비교용: 점수 높은 쌍부터 순차 배정 (문서 7장의 '최고점부터 순차 배정')
 export function solveGreedy(pairs) {
-  const usedB = new Set(), usedP = new Set(), chosen = []
+  const usedR = new Set(), usedP = new Set(), chosen = []
   for (const p of [...pairs].sort((a, b) => b.score - a.score)) {
-    if (usedB.has(p.buyer_id) || usedP.has(p.product_id)) continue
-    usedB.add(p.buyer_id); usedP.add(p.product_id); chosen.push(p)
+    if (usedR.has(p.request_id) || usedP.has(p.product_id)) continue
+    usedR.add(p.request_id); usedP.add(p.product_id); chosen.push(p)
   }
-  const buyers = new Set(pairs.map(p => p.buyer_id)).size, products = new Set(pairs.map(p => p.product_id)).size
-  return summarize('최고점부터 순차 배정', chosen, buyers, products)
+  const requests = new Set(pairs.map(p => p.request_id)).size, products = new Set(pairs.map(p => p.product_id)).size
+  return summarize('최고점부터 순차 배정', chosen, requests, products)
 }
 
-function summarize(method, chosen, buyerCount, productCount) {
+function summarize(method, chosen, requestCount, productCount) {
   return {
-    method, pairs: chosen, matched: chosen.length, buyerCount, productCount,
+    method, pairs: chosen, matched: chosen.length, requestCount, productCount,
     total: Math.round(chosen.reduce((s, p) => s + p.score, 0) * 100) / 100,
     byProduct: new Map(chosen.map(p => [p.product_id, p])),
-    byBuyer: new Map(chosen.map(p => [p.buyer_id, p]))
+    byRequest: new Map(chosen.map(p => [p.request_id, p]))
   }
 }
