@@ -6,7 +6,7 @@ import {
   Sparkles, Star, Tag, TrendingDown, UserRound, Wallet, X, Zap
 } from 'lucide-react'
 import { CATALOG, MEETUP_SPOTS, BUYER_ORIGINS, TRADE_METHODS, CONDITIONS, findItem, findSpot, KRW } from './data/catalog'
-import { currentPrice, hoursLeft, matchingResult, rankProducts, topBuyers, reliability, MODEL, FACTORS, FACTOR_LABELS, DEFAULT_PRIORITY, RANK_WEIGHTS, buyerConfig, isValidPriority } from './lib/matching'
+import { currentPrice, hoursLeft, saleTimeLeft, matchingResult, rankProducts, topBuyers, reliability, MODEL, FACTORS, FACTOR_LABELS, DEFAULT_PRIORITY, RANK_WEIGHTS, buyerConfig, isValidPriority } from './lib/matching'
 import { supabase, HAS_SUPABASE, imageUrl } from './lib/supabase'
 import PriorityPicker, { BUYER_FACTOR_LABELS } from './PriorityPicker'
 import { authErrorMessage } from './lib/authErrors'
@@ -83,7 +83,8 @@ function ProductCard({ product, request, userId, onReserve, onRequest, inProgres
   const result = !preview && request ? (mode === 'final' ? finalProductResult(product, request, Date.now()) : matchingResult(product, request, userId, Date.now(), cfg)) : null
   const price = result?.price ?? currentPrice(product)
   const own = !preview && product.seller_id === userId
-  const isAvailable = product.status === 'active' && new Date(product.expires_at).getTime() > Date.now()
+  const sale = saleTimeLeft(product)
+  const isAvailable = product.status === 'active' && sale.open
   const photo = product.image_path && imageUrl(product.image_path)
   return <article className={`product-card ${assigned ? 'assigned' : ''}`}>
     <div className={`product-visual ${item.color}`}>
@@ -96,7 +97,7 @@ function ProductCard({ product, request, userId, onReserve, onRequest, inProgres
       <p className="product-description">{product.description || '이웃과 함께 1+1 상품을 나눠요.'}</p>
       <div className="product-facts">
         <span><MapPin size={14}/>{product.meetup_label}</span>
-        <span><Clock3 size={14}/>{hoursLeft(product.expires_at)} · {product.quantity ?? 1}개 · {product.trade_method ?? '직거래'}</span>
+        <span><Clock3 size={14}/>{sale.label} · {product.quantity ?? 1}개 · {product.trade_method ?? '직거래'}</span>
         <span className="seller-rating"><Star size={14}/>{product.seller_rating_count ? <>판매자 평점 <b>{Number(product.seller_rating_avg).toFixed(1)}</b> ({product.seller_rating_count})</> : '새 판매자 (평가 없음)'}</span>
       </div>
       {result && <div className="match-mini four">{['P','D','T','R'].map(k=><div key={k}><span>{BUYER_FACTOR_LABELS[k]}</span><b>{Math.round(result.factors[k]*100)}%</b></div>)}</div>}
