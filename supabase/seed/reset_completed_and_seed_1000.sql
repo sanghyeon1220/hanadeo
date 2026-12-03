@@ -6,23 +6,25 @@
 begin;
 
 -- ===== (1) 거래 완료 데이터 삭제 =====
-create temp table _done on commit drop as
-  select id as match_id, product_id, request_id from public.matches where status = 'completed';
-
--- 판매 완료(sold) 상품에 걸린 다른 매칭 기록(취소 등)도 함께 지워야 상품을 지울 수 있음
-delete from public.matches
- where status = 'completed'
-    or product_id in (select id from public.products where status = 'sold');        -- 채팅·평가는 자동 삭제(cascade)
-
-delete from public.products p
- where p.status = 'sold'
-   and not exists (select 1 from public.matches m where m.product_id = p.id);
-
--- 완료된 거래에 쓰였던 구매 요청 중, 닫혀 있고 다른 매칭 기록이 없는 것
-delete from public.buyer_requests r
- where r.id in (select request_id from _done)
+-- 한 문장(CTE)으로 처리합니다. SQL Editor 가 문장마다 따로 실행해도 깨지지 않고, 다시 실행해도 안전합니다.
+with sold as (
+  select id from public.products where status = 'sold'
+), done_req as (                                   -- 완료된 거래에 쓰였던 구매 요청
+  select distinct request_id from public.matches where status = 'completed'
+), del_m as (                                      -- 완료된 매칭 + 판매 완료 상품에 걸린 다른 매칭(취소 등). 채팅·평가는 자동 삭제
+  delete from public.matches m
+   where m.status = 'completed' or m.product_id in (select id from sold)
+  returning m.id
+), del_p as (                                      -- 판매 완료 상품 (지우지 않는 매칭이 걸려 있으면 남김)
+  delete from public.products p
+   where p.id in (select id from sold)
+     and not exists (select 1 from public.matches m where m.product_id = p.id and m.id not in (select id from del_m))
+  returning p.id
+)
+delete from public.buyer_requests r                -- 그 거래의 닫힌 구매 요청 (다른 매칭 기록이 남아 있으면 남김)
+ where r.id in (select request_id from done_req)
    and r.status = 'closed'
-   and not exists (select 1 from public.matches m where m.request_id = r.id);
+   and not exists (select 1 from public.matches m where m.request_id = r.id and m.id not in (select id from del_m));
 
 -- ===== (2) 상품 1000개 시드 =====
 delete from auth.users where email in ('seed-35@hanadeo.test', 'seed-36@hanadeo.test', 'seed-37@hanadeo.test', 'seed-38@hanadeo.test', 'seed-39@hanadeo.test', 'seed-40@hanadeo.test', 'seed-41@hanadeo.test', 'seed-42@hanadeo.test', 'seed-43@hanadeo.test', 'seed-44@hanadeo.test');
