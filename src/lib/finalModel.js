@@ -1,10 +1,11 @@
-// 하나더 기말 모형 — 할당 모형(OR) 문서 구현
+// 하나더 기말 모형 — 할당 모형(OR) 문서 수정본 구현
 // ---------------------------------------------------------------
 // 결정변수 x_ij = 1 이면 판매상품 i 를 구매 요청 j 에 배정
 // 목적함수  max Z = Σ_i Σ_j M_ij x_ij
 // C1  Σ_j x_ij ≤ 1                (판매상품 한 건당 최대 한 번)
 // C2  Σ_{j∈J_b} Σ_i x_ij ≤ 1       (구매자 한 명당 최대 한 건 — 요청이 여러 개여도)
 // C3  x_ij ≤ A_ij                  (상품·계정 G, 판매 상태 S, 예산 p_i(τ) ≤ v_j, 거래시간 H)
+// 입력값 검증  e_i−r_i>0, c_i^S−a_i^S>0, v_j>0, c_j^B−a_j^B>0 을 못 지키면 계산에서 제외
 // C4  x_ij ∈ {0,1}
 //
 // 적합도 (문서 4장)
@@ -30,32 +31,44 @@ const ms = v => new Date(v).getTime()
 export function finalDistance(km) { return 1.5 / (1.5 + Math.max(0, km)) }
 export function finalRating(avg, count) { return count > 0 ? clamp(Number(avg) / 5) : 0.5 }
 
-// 거래 가능시간 겹침(시간 단위). 이미 지난 시간은 거래에 쓸 수 없어 매칭 시각 τ 이후만 셉니다.
-export function overlapHours(product, request, now = Date.now()) {
-  const start = Math.max(ms(product.available_from), ms(request.available_from), now)
+// 거래 가능시간 겹침 ℓ_ij (시간 단위) — 수정본 4장
+//   ℓ_ij = max(0, min(c_i^S, c_j^B) − max(a_i^S, a_j^B))
+// 한 시각에서만 맞닿으면 0 → H_ij = 0
+export function overlapHours(product, request) {
+  const start = Math.max(ms(product.available_from), ms(request.available_from))
   const end = Math.min(ms(product.available_until), ms(request.available_until))
   return Math.max(0, (end - start) / 3600000)
 }
 
-// C3: 거래 가능 여부 A_ij (실제 예약과 맞추기 위해 수량 조건도 함께 확인)
+// 입력값 검증 — 수정본 4장. 0으로 나누는 계산을 막기 위해 조건을 못 지키면 매칭 계산에서 뺍니다.
+//   e_i − r_i > 0 (전체 판매기간),  c_i^S − a_i^S > 0 (판매자 가능시간)
+export function validProduct(product) {
+  return ms(product.expires_at) - ms(product.created_at) > 0 && ms(product.available_until) - ms(product.available_from) > 0
+}
+//   v_j > 0 (최대 구매가격),  c_j^B − a_j^B > 0 (구매자 가능시간)
+export function validRequest(request) {
+  return Number(request.max_budget) > 0 && ms(request.available_until) - ms(request.available_from) > 0
+}
+
+// C3: 거래 가능 여부 A_ij = G·S·(p_i(τ) ≤ v_j)·H — 수정본의 네 조건
 export function feasible(product, request, now = Date.now()) {
+  if (!validProduct(product) || !validRequest(request)) return false        // 입력값 검증
   if (product.product_key !== request.product_key) return false            // G: 상품 코드
   if (product.seller_id === request.buyer_id) return false                 // G: 다른 계정
-  if (product.status !== 'active' || ms(product.expires_at) <= now) return false // S
-  if (Number(product.quantity ?? 1) < Number(request.quantity ?? 1)) return false
-  if (currentPrice(product, now) > Number(request.max_budget)) return false // 예산
-  return overlapHours(product, request, now) > 0                          // H
+  if (product.status !== 'active' || ms(product.expires_at) <= now) return false // S: 판매 중 · 유통기한
+  if (currentPrice(product, now) > Number(request.max_budget)) return false // C3-3 예산
+  return overlapHours(product, request) > 0                               // H: 거래시간
 }
 
 export function finalFactors(product, request, sellerRating = {}, now = Date.now()) {
   const price = currentPrice(product, now)
   const km = distanceKm(+product.latitude, +product.longitude, +request.latitude, +request.longitude)
-  const buyerWindowH = Math.max(1e-9, (ms(request.available_until) - ms(request.available_from)) / 3600000)
+  const buyerWindowH = (ms(request.available_until) - ms(request.available_from)) / 3600000   // validRequest 로 양수 보장
   return {
     price, km,
     P: clamp(1 - 0.5 * price / Number(request.max_budget)),
     D: finalDistance(km),
-    T: clamp(overlapHours(product, request, now) / buyerWindowH),
+    T: clamp(overlapHours(product, request) / buyerWindowH),
     R: finalRating(sellerRating.avg, sellerRating.count),
     U: clamp(Number(request.urgency) / 5)
   }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { finalDistance, finalRating, finalFactors, feasible, scoreWith, personalScore, defaultScore, solveAssignment, solveGreedy } from '../src/lib/finalModel.js'
+import { finalDistance, finalRating, finalFactors, feasible, overlapHours, validProduct, validRequest, scoreWith, personalScore, defaultScore, solveAssignment, solveGreedy } from '../src/lib/finalModel.js'
 import { currentPrice, weightsFromPriority, seededRandom } from '../src/lib/matching.js'
 
 const H = 3600000, t0 = new Date('2026-11-29T00:00:00Z').getTime(), iso = h => new Date(t0 + h * H).toISOString()
@@ -30,6 +30,21 @@ test('C3: 같은 계정·다른 상품·판매 종료 배정 불가', () => {
   assert.equal(feasible(product, { ...request, buyer_id: 's' }, t0), false)
   assert.equal(feasible(product, { ...request, product_key: 'banana' }, t0), false)
   assert.equal(feasible({ ...product, status: 'reserved' }, request, t0), false)
+})
+
+test('수정본 ℓ_ij: 매칭 시각과 관계없이 두 가능시간 구간의 겹친 길이', () => {
+  assert.equal(overlapHours(product, request), 1)
+  assert.equal(finalFactors(product, request, {}, t0 + 18.5 * H).T, 0.5)   // 시간이 지나도 T 는 그대로
+})
+test('수정본 입력값 검증: 판매기간·판매자/구매자 가능시간·예산이 양수가 아니면 제외', () => {
+  assert.equal(validProduct(product), true); assert.equal(validRequest(request), true)
+  assert.equal(feasible({ ...product, expires_at: product.created_at }, request, t0 - 11 * H), false)        // e_i − r_i = 0
+  assert.equal(feasible({ ...product, available_until: product.available_from }, request, t0), false)      // c_i^S − a_i^S = 0
+  assert.equal(feasible(product, { ...request, max_budget: 0 }, t0), false)                                  // v_j = 0
+  assert.equal(feasible(product, { ...request, available_until: request.available_from }, t0), false)      // c_j^B − a_j^B = 0
+})
+test('수정본 A_ij 는 네 조건(G·S·예산·H)만 본다 — 수량은 조건이 아님', () => {
+  assert.equal(feasible({ ...product, quantity: 1 }, { ...request, quantity: 3 }, t0), true)
 })
 
 test('가중치: 구매자가 평점을 1순위로 올리면 R 비중 30%', () => {
