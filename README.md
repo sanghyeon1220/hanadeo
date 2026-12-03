@@ -1,3 +1,5 @@
+> **2026-12-03** 예약 수락 · 거래 승인 알림 · 구매 완료 후 판매자 평가 · 거래 채팅이 추가됐어요. Supabase SQL Editor에서 `supabase/migrations/20261203_accept_chat.sql` 을 한 번 실행해 주세요.
+
 > **2026-11-29** 매칭 방식 선택(기존 TOP 3 / 기말 최적 배정)이 추가됐어요. Supabase SQL Editor에서 `supabase/migrations/20261129_final_assignment.sql` 을 한 번 실행해 주세요.
 
 # 안드로이드 앱 (APK)

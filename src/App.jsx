@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowRight, ArrowUpRight, BadgeCheck, Check, CheckCircle2, ChevronDown, Clock3, Download, Share,
   Compass, HeartHandshake, Info, Leaf, LocateFixed, LogIn, LogOut, MapPin,
-  Menu, Package, Plus, Search, ShieldCheck, ShoppingBag, SlidersHorizontal,
+  Menu, MessageCircle, Package, Plus, Search, ShieldCheck, ShoppingBag, SlidersHorizontal,
   Sparkles, Star, Tag, TrendingDown, UserRound, Wallet, X, Zap
 } from 'lucide-react'
 import { CATALOG, MEETUP_SPOTS, BUYER_ORIGINS, TRADE_METHODS, CONDITIONS, findItem, findSpot, KRW } from './data/catalog'
@@ -10,6 +10,7 @@ import { currentPrice, hoursLeft, matchingResult, rankProducts, topBuyers, relia
 import { supabase, HAS_SUPABASE, imageUrl } from './lib/supabase'
 import PriorityPicker, { BUYER_FACTOR_LABELS } from './PriorityPicker'
 import { authErrorMessage } from './lib/authErrors'
+import { NoticeBar, RateModal, ChatPanel, useStoredMap } from './TradeExtras'
 import { finalProductResult, finalRankProducts, solveAssignment, solveGreedy } from './lib/finalModel'
 
 const MODES = [
@@ -237,6 +238,11 @@ export default function App() {
   const [mode, setModeState] = useState(() => { try { return localStorage.getItem('hanadeo-mode') === 'final' ? 'final' : 'top3' } catch { return 'top3' } })
   const setMode = m => { setModeState(m); try { localStorage.setItem('hanadeo-mode', m) } catch { /* 저장 불가 환경 */ } }
   const [assignState, setAssignState] = useState(null)
+  const [msgMeta, setMsgMeta] = useState([])
+  const [chatId, setChatId] = useState(null)
+  const [rateFor, setRateFor] = useState(null)
+  const [readMap, setRead] = useStoredMap('hanadeo-chat-read')
+  const [seenMap, setSeen] = useStoredMap('hanadeo-notice-seen')
   // 화면을 바꾸면 앱처럼 맨 위에서 시작
   useEffect(() => { try { window.scrollTo({ top: 0 }) } catch {} }, [page])
   const user = session?.user
@@ -278,6 +284,8 @@ export default function App() {
       setLiveProducts(p.data ?? [])
       setLiveRequests(r.data ?? [])
       setLiveMatches(m.data ?? [])
+      const ms=await supabase.from('messages').select('id,match_id,sender_id,created_at').order('created_at',{ascending:false}).limit(500)
+      if (!ms.error) setMsgMeta(ms.data ?? [])
       const sellerIds=[...new Set((p.data ?? []).map(x=>x.seller_id))]
       if (sellerIds.length) {
         const rt=await supabase.rpc('get_seller_ratings',{p_sellers:sellerIds})
@@ -296,6 +304,29 @@ export default function App() {
     finally { setLoading(false) }
   }, [session?.user?.id, notify])
   useEffect(() => { refresh() }, [refresh])
+
+  // 거래 상태·채팅만 가볍게 다시 읽기 (판매자 수락·새 메시지 알림용)
+  const syncTrades = useCallback(async () => {
+    if (!session?.user) return
+    const [m, ms] = await Promise.all([
+      supabase.from('matches').select('*, products(title,product_key,image_path,meetup_label), buyer_requests(product_key,urgency,meetup_label)').order('created_at',{ascending:false}),
+      supabase.from('messages').select('id,match_id,sender_id,created_at').order('created_at',{ascending:false}).limit(500)
+    ])
+    if (!m.error) setLiveMatches(m.data ?? [])
+    if (!ms.error) setMsgMeta(ms.data ?? [])
+  }, [session?.user?.id])
+  useEffect(() => {
+    if (!session?.user) return
+    // 실시간 구독 + 실시간이 꺼져 있어도 15초마다·앱으로 돌아올 때 확인
+    const ch = supabase.channel?.(`trades-${session.user.id}`)
+    ch?.on('postgres_changes', { event: '*', schema: 'public', table: 'matches' }, () => syncTrades())
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, () => syncTrades())
+      .subscribe()
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') syncTrades() }, 15000)
+    const onFocus = () => syncTrades()
+    window.addEventListener('focus', onFocus)
+    return () => { clearInterval(timer); window.removeEventListener('focus', onFocus); if (ch) supabase.removeChannel?.(ch) }
+  }, [session?.user?.id, syncTrades])
 
   // 기말 모형: 거래 가능한 모든 쌍의 점수표를 받아 전체 최적 배정을 계산
   const loadAssignment = useCallback(async () => {
@@ -371,7 +402,7 @@ export default function App() {
         if(error) throw error
         await refresh()
       }
-      notify('매칭 예약이 완료됐어요. 내 거래에서 확인하세요!')
+      notify('판매자에게 예약을 요청했어요. 판매자가 수락하면 바로 알려드릴게요!')
       setPage('matches')
     } catch(err){notify(err.message,true)}
     finally {setBusyId(null)}
@@ -411,7 +442,9 @@ export default function App() {
         if(error) throw error
         await refresh()
       }
-      notify(action==='cancel'?'예약이 취소됐어요.':action==='no_show'?'노쇼로 기록했어요. 구매자 신뢰도에 반영돼요.':'거래 완료로 변경했어요!')
+      const asBuyer=match.buyer_id===user?.id
+      if (action==='complete' && asBuyer && !myReviews[match.id]) setRateFor(match.id)
+      notify(action==='cancel'?(match.status==='pending'?'예약 요청을 취소했어요.':'예약이 취소됐어요.'):action==='no_show'?'노쇼로 기록했어요. 구매자 신뢰도에 반영돼요.':asBuyer?'구매 완료! 판매자를 평가해 주세요.':'거래 완료로 변경했어요!')
     } catch(err){notify(err.message,true)}
     finally {setBusyId(null)}
   }
@@ -422,6 +455,7 @@ export default function App() {
       const {error}=await supabase.rpc('rate_seller',{p_match_id:match.id,p_rating:rating})
       if(error) throw error
       setMyReviews(old=>({...old,[match.id]:rating}))
+      setRateFor(null)
       notify('판매자 평가를 남겼어요. 고마워요!')
       await refresh()
     } catch(err){notify(err.message,true)}
@@ -457,11 +491,76 @@ export default function App() {
   }
 
   const signOut=async()=>{const {error}=await supabase.auth.signOut();if(error)notify(error.message,true);else{setPage('discover');setActiveRequestId(null)}}
+  const respondMatch = async (match, accept) => {
+    setBusyId(match.id)
+    try {
+      const {error}=await supabase.rpc('respond_match',{p_match_id:match.id,p_accept:accept})
+      if(error) throw error
+      await refresh()
+      notify(accept?'예약을 수락했어요. 구매자에게 거래 승인 알림이 갔어요.':'요청을 거절했어요. 상품은 다시 판매 중으로 돌아가요.')
+    } catch(err){notify(err.message,true)}
+    finally{setBusyId(null)}
+  }
+
+  const partnerOf = m => m.partner || nicknames[m.buyer_id===user?.id ? m.seller_id : m.buyer_id]
+  const titleOf = m => m.products?.title || products.find(p=>p.id===m.product_id)?.title || '나눔 상품'
+  const unreadBy = {}
+  for (const x of msgMeta) if (x.sender_id !== user?.id && x.created_at > (readMap[x.match_id] || '')) unreadBy[x.match_id] = (unreadBy[x.match_id] || 0) + 1
+  const unreadTotal = Object.values(unreadBy).reduce((a, b) => a + b, 0)
+  const markRead = useCallback((id, iso) => { if ((readMap[id] || '') < iso) setRead(id, iso) }, [readMap, setRead])
+  const recentIso = iso => iso && Date.now() - Date.parse(iso) < 3 * 864e5
+  const notices = []
+  if (user) {
+    for (const m of matches) {
+      const asBuyer = m.buyer_id === user.id
+      if (asBuyer && m.status === 'reserved' && recentIso(m.accepted_at) && !seenMap[`acc-${m.id}`])
+        notices.push({ key: `acc-${m.id}`, tone: 'good', dismissable: true, title: '거래가 승인됐어요!', body: `${partnerOf(m) || '판매자'}님이 ${titleOf(m)} 예약을 수락했어요. 채팅으로 만날 시간을 정해 보세요.`,
+          actions: [{ label: '채팅하기', primary: true, icon: <MessageCircle size={14}/>, onClick: () => { setSeen(`acc-${m.id}`, 1); setChatId(m.id) } }] })
+      if (asBuyer && m.status === 'cancelled' && m.before_accept && m.cancelled_by === m.seller_id && recentIso(m.created_at) && !seenMap[`rej-${m.id}`])
+        notices.push({ key: `rej-${m.id}`, tone: 'warn', dismissable: true, title: '예약 요청이 거절됐어요', body: `${titleOf(m)} 예약은 판매자 사정으로 거절됐어요. 다른 상품을 찾아보세요.`,
+          actions: [{ label: '상품 둘러보기', onClick: () => { setSeen(`rej-${m.id}`, 1); setPage('discover') } }] })
+    }
+    const pendingIn = matches.filter(m => m.seller_id === user.id && m.status === 'pending').length
+    if (pendingIn) notices.push({ key: 'pending', tone: 'warn', dismissable: false, title: `새 예약 요청 ${pendingIn}건`, body: '구매자가 예약을 요청했어요. 수락하면 구매자에게 거래 승인 알림이 가요.',
+      actions: page === 'matches' ? [] : [{ label: '확인하기', primary: true, onClick: () => setPage('matches') }] })
+    if (unreadTotal && page !== 'matches' && !chatId) notices.push({ key: 'unread', tone: 'warn', dismissable: false, title: `읽지 않은 메시지 ${unreadTotal}개`, body: '거래 상대가 메시지를 보냈어요.',
+      actions: [{ label: '내 거래', primary: true, icon: <MessageCircle size={14}/>, onClick: () => setPage('matches') }] })
+  }
+  const tradeBadge = (user ? matches.filter(m => m.seller_id === user.id && m.status === 'pending').length : 0) + unreadTotal
+  const chatMatch = chatId ? matches.find(m => m.id === chatId) : null
+  const rateMatch = rateFor ? matches.find(m => m.id === rateFor) : null
+
+  const statusText = m => m.status === 'pending' ? (m.buyer_id === user.id ? '수락 대기' : '예약 요청')
+    : m.status === 'reserved' ? '예약 확정' : m.status === 'completed' ? '거래 완료'
+    : m.no_show ? '노쇼' : m.before_accept ? (m.cancelled_by === m.seller_id ? '거절됨' : '요청 취소') : '취소됨'
+  const renderMatch = m => {
+    const item = findItem(m.products?.product_key || products.find(p => p.id === m.product_id)?.product_key)
+    const asBuyer = m.buyer_id === user.id, busy = busyId === m.id, unread = unreadBy[m.id] || 0
+    const chatBtn = <button className="button tiny outline chat-button" onClick={() => setChatId(m.id)}><MessageCircle size={14}/>채팅{unread > 0 && <span className="chat-badge">{unread}</span>}</button>
+    return <article className={`match-row ${m.status === 'pending' && !asBuyer ? 'needs-action' : ''}`} key={m.id}>
+      <div className={`match-icon ${item.color}`}>{item.icon}</div>
+      <div className="match-info">
+        <div className="match-title"><h3>{titleOf(m)}</h3><span className={`status status-${m.status}`}>{statusText(m)}</span></div>
+        <div className="match-meta">{asBuyer ? '구매자' : '판매자'}{partnerOf(m) ? ` · 상대 ${partnerOf(m)}` : ''} · 매칭 {Number(m.score).toFixed(1)}점 · 예약 {KRW(m.booked_price)} · {shortDate(m.created_at)}</div>
+        {m.status === 'pending' && <div className="match-hint">{asBuyer ? '판매자가 수락하면 알림이 와요. 그동안 채팅으로 먼저 인사해 보세요.' : `${partnerOf(m) || '구매자'}님이 이 상품을 예약하고 싶어해요. 수락하면 거래가 확정돼요.`}</div>}
+        {m.status === 'reserved' && asBuyer && <div className="match-hint good">판매자가 거래를 승인했어요. 물건을 받은 뒤 '구매 완료'를 눌러 주세요.</div>}
+      </div>
+      <div className="match-actions">
+        {m.status === 'pending' && !asBuyer && <><button className="button tiny primary" disabled={busy} onClick={() => respondMatch(m, true)}>수락 <Check size={14}/></button><button className="button tiny outline" disabled={busy} onClick={() => respondMatch(m, false)}>거절</button></>}
+        {m.status === 'pending' && asBuyer && <button className="button tiny outline" disabled={busy} onClick={() => changeMatch(m, 'cancel')}>요청 취소</button>}
+        {m.status === 'reserved' && asBuyer && <><button className="button tiny primary" disabled={busy} onClick={() => changeMatch(m, 'complete')}>구매 완료 <Check size={14}/></button><button className="button tiny outline" disabled={busy} onClick={() => changeMatch(m, 'cancel')}>예약 취소</button></>}
+        {m.status === 'reserved' && !asBuyer && <><button className="button tiny primary" disabled={busy} onClick={() => changeMatch(m, 'complete')}>거래 완료 <Check size={14}/></button><button className="button tiny outline" disabled={busy} onClick={() => changeMatch(m, 'no_show')} title="구매자가 나타나지 않았을 때">노쇼 신고</button><button className="button tiny outline" disabled={busy} onClick={() => changeMatch(m, 'cancel')}>예약 취소</button></>}
+        {asBuyer && m.status === 'completed' && <RateSeller match={m} myRating={myReviews[m.id]} onRate={rateSeller} busy={busyId === `rate-${m.id}`}/>}
+        {(m.status !== 'cancelled' || unread > 0 || msgMeta.some(x => x.match_id === m.id)) && chatBtn}
+      </div>
+    </article>
+  }
+
   const navs=[{key:'discover',label:'상품 둘러보기',short:'홈',icon:Compass},{key:'sell',label:'상품 나누기',short:'나누기',icon:Plus},{key:'request',label:'구매 요청',short:'요청',icon:SlidersHorizontal},{key:'matches',label:'내 거래',short:'내 거래',icon:ShoppingBag}]
 
   return <div className="app-shell">
-    <header className="site-header"><div className="header-inner"><button className="logo-button" onClick={()=>setPage('discover')}><Logo/></button><nav className={`main-nav ${menu?'open':''}`}>{navs.map(n=><button key={n.key} className={page===n.key?'active':''} onClick={()=>{setPage(n.key);setMenu(false)}}><n.icon size={16}/>{n.label}</button>)}</nav><div className="header-actions">{user && <span className="user-avatar" title={user.email}><UserRound size={17}/></span>}{session && <button className="icon-action" title="로그아웃" onClick={signOut}><LogOut size={19}/></button>}{install.canShow && <button className="install-button" onClick={()=>install.ios ? setIosHelp(true) : install.prompt()}><Download size={15}/>앱 설치</button>}<button className="menu-button" title="메뉴" onClick={()=>setMenu(v=>!v)}>{menu?<X size={22}/>:<Menu size={22}/>}</button></div></div></header>
-    {!HAS_SUPABASE ? <main className="container"><div className="loading-panel"><b>서버 설정이 필요해요.</b><br/>VITE_SUPABASE_URL과 VITE_SUPABASE_PUBLISHABLE_KEY 환경 변수를 넣은 뒤 다시 배포해 주세요.</div></main> : authLoading ? <main className="container"><div className="loading-panel">로그인 상태 확인 중...</div></main> : !session ? <main className="container"><AuthPanel onToast={notify}/></main> : <main>
+    <header className="site-header"><div className="header-inner"><button className="logo-button" onClick={()=>setPage('discover')}><Logo/></button><nav className={`main-nav ${menu?'open':''}`}>{navs.map(n=><button key={n.key} className={page===n.key?'active':''} onClick={()=>{setPage(n.key);setMenu(false)}}><n.icon size={16}/>{n.label}{n.key==='matches' && tradeBadge>0 && <span className="nav-badge">{tradeBadge}</span>}</button>)}</nav><div className="header-actions">{user && <span className="user-avatar" title={user.email}><UserRound size={17}/></span>}{session && <button className="icon-action" title="로그아웃" onClick={signOut}><LogOut size={19}/></button>}{install.canShow && <button className="install-button" onClick={()=>install.ios ? setIosHelp(true) : install.prompt()}><Download size={15}/>앱 설치</button>}<button className="menu-button" title="메뉴" onClick={()=>setMenu(v=>!v)}>{menu?<X size={22}/>:<Menu size={22}/>}</button></div></div></header>
+    {!HAS_SUPABASE ? <main className="container"><div className="loading-panel"><b>서버 설정이 필요해요.</b><br/>VITE_SUPABASE_URL과 VITE_SUPABASE_PUBLISHABLE_KEY 환경 변수를 넣은 뒤 다시 배포해 주세요.</div></main> : authLoading ? <main className="container"><div className="loading-panel">로그인 상태 확인 중...</div></main> : !session ? <main className="container"><AuthPanel onToast={notify}/></main> : <main><NoticeBar notices={notices} onDismiss={k=>setSeen(k,1)}/>
       {page==='discover' && <>
         <section className="hero"><div className="container hero-grid"><div className="hero-copy"><Pill icon={Leaf}>함께 나누면 더 커지는 가치</Pill><h1>남는 하나가,<br/><span>누군가에게</span><br/>필요한 하나로.</h1><p>1+1 상품을 필요한 이웃과 연결해요.<br/>거리부터 가격, 거래 시간까지 똑똑하게.</p><div className="hero-buttons"><button className="button primary" onClick={()=>setPage('request')}>맞는 상품 찾기 <ArrowRight size={17}/></button><button className="button subtle" onClick={()=>setPage('sell')}>상품 등록하기 <Plus size={16}/></button></div><div className="hero-stats"><div><b>{activeProducts.length}<span>개</span></b><small>나눔 상품</small></div><div><b>{matches.filter(m=>m.status==='completed').length}<span>건</span></b><small>완료된 거래</small></div><div><b>5<span>가지</span></b><small>매칭 지표</small></div></div></div><div className="hero-art" aria-hidden="true"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="floating-card float-one"><span>🥛</span><div><small>방금 등록됐어요</small><b>우유 1L</b></div><div className="float-check"><Check size={15}/></div></div><div className="giant-heart"><HeartHandshake size={92} strokeWidth={1.4}/><span className="heart-spark one">✦</span><span className="heart-spark two">✳</span></div><div className="floating-card float-two"><div className="float-circle"><Sparkles size={19}/></div><div><small>스마트 매칭</small><b>가까운 이웃 추천!</b></div></div><div className="orbit-caption">SHARE MORE · WASTE LESS</div></div></div></section>
         <section className="container catalog-section"><div className="section-heading"><div><Pill icon={Sparkles}>{activeRequest?'나에게 딱 맞는 추천':'NEARBY SHARING'}</Pill><h2>{activeRequest?'내 조건에 맞는 상품':'지금 나눔 중인 상품'}<span className="heading-count">{shownProducts.length}</span></h2><p>{activeRequest?`${findItem(activeRequest.product_key).name} · 최대 ${KRW(activeRequest.max_budget)} · 내 우선순위 ${(isValidPriority(activeRequest.priority)?activeRequest.priority:DEFAULT_PRIORITY).map(k=>BUYER_FACTOR_LABELS[k]).join(' > ')}`:'가까운 이웃들이 기다리고 있는 1+1 상품을 살펴보세요.'}</p></div><button className="button subtle" onClick={()=>setPage('request')}>{activeRequest?'구매 요청 추가하기':'내 조건으로 찾기'}<ArrowRight size={16}/></button></div>
@@ -478,7 +577,7 @@ export default function App() {
         <section className="container how-section"><div><Pill icon={ShieldCheck}>HOW IT WORKS</Pill><h2>나눔은 쉽고, 매칭은 똑똑하게.</h2></div><div className="how-grid"><div><span>01</span><div className="how-icon"><Package size={26}/></div><h3>상품 등록</h3><p>남는 1+1 상품의 가격과 거래 시간을 알려주세요.</p></div><div><span>02</span><div className="how-icon"><Sparkles size={26}/></div><h3>조건 매칭</h3><p>상품 일치 후 거리·가격·시간·유통기한을 계산해요.</p></div><div><span>03</span><div className="how-icon"><HeartHandshake size={26}/></div><h3>거래 예약</h3><p>안전한 공개 장소에서 만나 나눔을 완성해요.</p></div></div></section></>}
       {page==='sell' && <section className="container inner-page"><SellForm onSubmit={handleSale} busy={busyId==='sale'}/></section>}
       {page==='request' && <section className="container inner-page"><RequestForm onSubmit={handleRequest} busy={busyId==='request'}/></section>}
-      {page==='matches' && <section className="container matches-section"><div className="section-heading"><div><Pill icon={HeartHandshake}>MY SHARING</Pill><h2>내 거래 내역</h2><p>예약 현황을 확인하고, 거래를 완료하거나 취소할 수 있어요.</p></div><button className="button subtle" onClick={()=>setPage('discover')}>상품 둘러보기 <ArrowRight size={15}/></button></div>{matches.length ? <div className="matches-list">{matches.map(m=>{const item=findItem(m.products?.product_key||products.find(p=>p.id===m.product_id)?.product_key);const buyer=m.buyer_id===user.id;return <article className="match-row" key={m.id}><div className={`match-icon ${item.color}`}>{item.icon}</div><div className="match-info"><div className="match-title"><h3>{m.products?.title||products.find(p=>p.id===m.product_id)?.title||'나눔 상품'}</h3><span className={`status status-${m.status}`}>{m.status==='reserved'?'예약 중':m.status==='completed'?'거래 완료':m.no_show?'노쇼':'취소됨'}</span></div><div className="match-meta">{buyer?'구매자':'판매자'}{(m.partner||nicknames[buyer?m.seller_id:m.buyer_id]) ? ` · 상대 ${m.partner||nicknames[buyer?m.seller_id:m.buyer_id]}` : ''} · 매칭 {Number(m.score).toFixed(1)}점 · 예약 {KRW(m.booked_price)} · {shortDate(m.created_at)}</div></div><div className="match-actions">{m.status==='reserved' && <>{!buyer && <button className="button tiny primary" disabled={busyId===m.id} onClick={()=>changeMatch(m,'complete')}>거래 완료 <Check size={14}/></button>}{!buyer && <button className="button tiny outline" disabled={busyId===m.id} onClick={()=>changeMatch(m,'no_show')} title="구매자가 나타나지 않았을 때">노쇼 신고</button>}<button className="button tiny outline" disabled={busyId===m.id} onClick={()=>changeMatch(m,'cancel')}>예약 취소</button></>}{buyer && m.status==='completed' && <RateSeller match={m} myRating={myReviews[m.id]} onRate={rateSeller} busy={busyId===`rate-${m.id}`}/>}</div></article>})}</div>:<Empty icon={HeartHandshake} title="아직 예약된 거래가 없어요" subtitle="먼저 구매 요청을 작성하고 마음에 드는 상품을 예약해 보세요." action="매칭 상품 찾기" onAction={()=>setPage('request')}/>}
+      {page==='matches' && <section className="container matches-section"><div className="section-heading"><div><Pill icon={HeartHandshake}>MY SHARING</Pill><h2>내 거래 내역</h2><p>예약 요청을 수락하고, 거래 상대와 채팅하고, 거래를 완료할 수 있어요.</p></div><button className="button subtle" onClick={()=>setPage('discover')}>상품 둘러보기 <ArrowRight size={15}/></button></div>{matches.length ? <div className="matches-list">{matches.map(renderMatch)}</div>:<Empty icon={HeartHandshake} title="아직 예약된 거래가 없어요" subtitle="먼저 구매 요청을 작성하고 마음에 드는 상품을 예약해 보세요." action="매칭 상품 찾기" onAction={()=>setPage('request')}/>}
         <div className="section-heading my-products-heading"><div><h2>내 판매글<span className="heading-count">{myProducts.length}</span></h2><p>{mode==='final'?'전체 최적 배정에서 각 판매글에 배정된 구매자를 보여줘요. 선택하면 거래가 시작돼요.':'판매 중인 글마다 매칭점수 상위 구매자 TOP 3를 추천해요. 마음에 드는 구매자를 선택하면 거래가 시작돼요.'}</p></div></div>
         <ModeSwitch mode={mode} onChange={setMode}/>
         {mode==='final' && <AssignmentSummary state={assignState} onReload={loadAssignment}/>}
@@ -486,8 +585,10 @@ export default function App() {
       </section>}
     </main>}
     <footer className="footer"><div className="container footer-inner"><Logo/><div><p>하나의 나눔, 두 배의 가치.</p><small>대학생 1+1 나눔 매칭 프로젝트 · 시연용 프로토타입</small></div><div className="footer-safe"><ShieldCheck size={18}/> 공개 만남 장소에서 안전하게 거래하세요.</div></div></footer>
-    <nav className="tab-bar" aria-label="하단 메뉴">{navs.map(n=><button key={n.key} className={`${page===n.key?'active':''} ${n.key==='sell'?'tab-main':''}`} onClick={()=>setPage(n.key)} aria-current={page===n.key?'page':undefined}><span className="tab-icon"><n.icon size={n.key==='sell'?22:20}/></span><span className="tab-label">{n.short}</span></button>)}</nav>
+    <nav className="tab-bar" aria-label="하단 메뉴">{navs.map(n=><button key={n.key} className={`${page===n.key?'active':''} ${n.key==='sell'?'tab-main':''}`} onClick={()=>setPage(n.key)} aria-current={page===n.key?'page':undefined}><span className="tab-icon"><n.icon size={n.key==='sell'?22:20}/>{n.key==='matches' && tradeBadge>0 && <span className="nav-badge">{tradeBadge}</span>}</span><span className="tab-label">{n.short}</span></button>)}</nav>
     {iosHelp && <div className="sheet-backdrop" onClick={()=>setIosHelp(false)}><div className="install-sheet" onClick={e=>e.stopPropagation()} role="dialog" aria-label="홈 화면에 추가하는 방법"><img src="/icons/icon-192.png" alt="" width="56" height="56"/><h3>하나더를 홈 화면에 추가하기</h3><ol><li>Safari 아래쪽의 <b>공유</b> 버튼 <Share size={15}/>을 눌러요.</li><li><b>홈 화면에 추가</b>를 골라요.</li><li>오른쪽 위 <b>추가</b>를 누르면 앱처럼 열려요.</li></ol><button className="button primary wide" onClick={()=>setIosHelp(false)}>확인</button></div></div>}
+    {chatMatch && <ChatPanel match={chatMatch} me={user.id} title={`${titleOf(chatMatch)} · ${KRW(chatMatch.booked_price)}`} partnerName={partnerOf(chatMatch)} canWrite={chatMatch.status!=='cancelled'} onClose={()=>setChatId(null)} onSeen={markRead} notify={notify}/>}
+    {rateMatch && <RateModal match={rateMatch} title={titleOf(rateMatch)} sellerName={partnerOf(rateMatch)} busy={busyId===`rate-${rateMatch.id}`} onRate={rateSeller} onClose={()=>setRateFor(null)}/>}
     {toast && <div className={`toast ${toast.error?'toast-error':''}`} role="status">{toast.error?<Info size={18}/>:<CheckCircle2 size={18}/>}<span>{toast.message}</span><button onClick={()=>setToast(null)} aria-label="닫기"><X size={15}/></button></div>}
   </div>
 }
