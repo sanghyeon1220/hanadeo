@@ -221,6 +221,16 @@ export function sensitivity(product, requests, { trials = 300, jitter = 0.3, see
   return { candidates: base.length, top1Stability: top1 / trials, top3Stability: top3 / trials, meanTau: tau / trials, trials }
 }
 
+// 상품 카드에 보여줄 '판매 남은 시간': 판매 종료 시각과 거래 가능 종료 중 먼저 오는 쪽까지.
+// 판매 종료 전이라도 거래 가능 시간이 끝났으면 구매자와 매칭될 수 없으므로 '거래 시간 종료'로 보여줍니다.
+export function saleTimeLeft(product, now = Date.now()) {
+  if (ms(product.expires_at) <= now) return { label: '판매 종료', open: false }
+  const until = ms(product.available_until)
+  if (Number.isFinite(until) && until <= now) return { label: '거래 시간 종료', open: false }
+  const end = Number.isFinite(until) ? Math.min(ms(product.expires_at), until) : ms(product.expires_at)
+  return { label: `판매 ${hoursLeft(end, now)}`, open: true }
+}
+
 export function hoursLeft(date, now = Date.now()) {
   const h = Math.ceil((ms(date) - now) / 3600000)
   if (h <= 0) return '판매 종료'
