@@ -183,3 +183,13 @@ test('판매자 TOP 3 의 R 은 그대로 구매자 신뢰도',()=>{
   const r=rankBuyers(p,[{...buyer,completed_count:6,closed_count:6}],t0)[0]
   assert.equal(r.factors.R,7/8)
 })
+
+test('거래 가능 시간이 끝난 상품은 판매 종료 전이어도 매칭 대상이 아니다', async () => {
+  const { saleTimeLeft, filterReason } = await import('../src/lib/matching.js')
+  const now = Date.parse('2026-12-06T09:00:00Z'), h = n => new Date(now + n * 3600000).toISOString()
+  const p = { product_key: 'cola_500ml', status: 'active', seller_id: 's', quantity: 1, original_price: 2000, min_price: 1000,
+    created_at: h(-10), expires_at: h(20), available_from: h(-5), available_until: h(-1) }
+  const r = { product_key: 'cola_500ml', buyer_id: 'b', quantity: 1, max_budget: 3000, available_from: h(-8), available_until: h(10) }
+  assert.equal(saleTimeLeft(p, now).open, false)
+  assert.equal(filterReason(p, r, now), 'time')
+})

@@ -342,7 +342,8 @@ export default function App() {
   useEffect(() => { if (mode === 'final') loadAssignment() }, [mode, loadAssignment, liveProducts, liveRequests, liveMatches])
   const myAssigned = mode === 'final' && user && activeRequest ? assignState?.opt?.byRequest.get(activeRequest.id) : null
 
-  const activeProducts = useMemo(() => products.filter(p=>p.status==='active'&&new Date(p.expires_at)>new Date()),[products])
+  // 판매 종료됐거나 거래 가능 시간이 끝난('거래 종료') 상품은 추천·배정·목록 어디에도 넣지 않음
+  const activeProducts = useMemo(() => products.filter(p=>p.status==='active'&&saleTimeLeft(p).open),[products])
   const recommended = useMemo(()=>!activeRequest ? [] : mode==='final' ? finalRankProducts(activeProducts, activeRequest, user?.id, Date.now()) : rankProducts(activeProducts, activeRequest, user?.id, Date.now(), buyerConfig(activeRequest)),[activeProducts,activeRequest,user?.id,mode])
   const rankedMap = useMemo(()=>new Map(recommended.map(p=>[p.id,p])),[recommended])
   const passesSearch = useCallback(p => {
