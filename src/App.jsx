@@ -274,8 +274,30 @@ export default function App() {
     if (!session?.user) return
     setLoading(true)
     try {
+      // Supabase API 는 한 번에 최대 1,000행만 돌려주므로 1,000개씩 나눠서 끝까지 받기.
+      // 받을 상품: 지금 거래 가능한 상품(판매 중 · 판매/거래 시간 남음) + 내 판매글(상태 무관)
+      const nowIso = new Date().toISOString()
+      const allPages = async build => {
+        const out = []
+        for (let from = 0; from < 50000; from += 1000) {
+          const { data, error } = await build().order('created_at',{ascending:false}).order('id').range(from, from + 999)
+          if (error) return { data: null, error }
+          out.push(...(data ?? []))
+          if (!data || data.length < 1000) break
+        }
+        return { data: out, error: null }
+      }
+      const loadProducts = async () => {
+        const [open, mine] = await Promise.all([
+          allPages(() => supabase.from('products').select('*').eq('status','active').gt('expires_at',nowIso).gt('available_until',nowIso)),
+          allPages(() => supabase.from('products').select('*').eq('seller_id',session.user.id))
+        ])
+        if (open.error || mine.error) return { data: null, error: open.error || mine.error }
+        const byId = new Map([...open.data, ...mine.data].map(x => [x.id, x]))
+        return { data: [...byId.values()].sort((x, y) => y.created_at.localeCompare(x.created_at)), error: null }
+      }
       const [p, r, m] = await Promise.all([
-        supabase.from('products').select('*').order('created_at',{ascending:false}),
+        loadProducts(),
         supabase.from('buyer_requests').select('*').order('created_at',{ascending:false}),
         supabase.from('matches').select('*, products(title,product_key,image_path,meetup_label), buyer_requests(product_key,urgency,meetup_label)').order('created_at',{ascending:false})
       ])
@@ -333,7 +355,14 @@ export default function App() {
   const loadAssignment = useCallback(async () => {
     if (!session?.user?.id) return
     setAssignState(s => ({ ...(s ?? {}), loading: true, error: null }))
-    const { data, error } = await supabase.rpc('assignment_pairs')
+    // 쌍이 1,000개를 넘으면 API 가 잘라서 주므로 1,000개씩 끝까지 받기
+    let data = [], error = null
+    for (let from = 0; from < 200000; from += 1000) {
+      const res = await supabase.rpc('assignment_pairs').range(from, from + 999)
+      if (res.error) { error = res.error; break }
+      data.push(...(res.data ?? []))
+      if (!res.data || res.data.length < 1000) break
+    }
     if (error) return setAssignState({ loading: false, error: error.message })
     const pairs = (data ?? []).map(r => ({ ...r, score: Number(r.score_personal), score_default: Number(r.score_default),
       factors: r.f_p == null ? null : { P: +r.f_p, D: +r.f_d, T: +r.f_t, R: +r.f_r, U: +r.f_u }, km: r.distance_km == null ? null : +r.distance_km }))
